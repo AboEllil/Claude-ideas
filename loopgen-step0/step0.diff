@@ -1,0 +1,300 @@
+diff -ru -x output -x '*.xlsx' -x __pycache__ lg/LoopGen/README.md work/README.md
+--- lg/LoopGen/README.md	2026-12-07 07:23:50.000000000 +0000
++++ work/README.md	2026-12-07 07:34:32.068003913 +0000
+@@ -38,6 +38,17 @@
+       `PIT DCS.dgn` limits it to DCS. A template named in TemplateMap is used only through its rules.
+ 6. **Slots.** `TX1-TAG` (or `TX1-TAG-1`) = signal 1, and `TX1-TAG-2` = signal 2. The order comes from the template
+    file name, then the database order in Sources. You can change it in Overrides → Slot order.
++   * **Fixed positions (TemplateMap "Slot order" with `|`).** `FIT/PIT/LIT/TIT | FI/PI/LI | FV/PV/LV/TV`:
++     `|` separates the slots, `/` the tag types allowed in one slot. Each slot takes the first unused row
++     (database order, then Excel row) whose tag type is allowed. A slot with no row stays empty, so its texts
++     become "" and DELETE mode removes its group: a control valve without indicator keeps the valve in slot 3.
++     The same type may be in two slots (`ZXV | ZXV`). Rows that fit no slot go after the last one, with a WARN.
++     Overrides → Slot order takes the same syntax with tag names (`J87-FIT-1 | J87-FI-1 | J87-FV-1`).
++   * The old `;` list (`PIT;FIT;FI`) still works: it sorts the rows and packs them into slots 1, 2, 3.
++   * Drawing-level texts (`TX1-LOOP`, `TX1-LOOP-TITLE`, `TX1-DWG-SHEET`, `TX1-DWG-BASE`, `TX1-SHEET-NO`, no `-n`)
++     always come from the first signal of the drawing, even when slot 1 is empty.
++   * The **Slot** column of LOOP_MASTER is the real slot number (it can skip numbers). Edit it and use `--draw`.
++   * Test: `py tests\test_slots.py`.
+ 7. **LOOP_MASTER.xlsx** has these sheets:
+    * **Signals:** everything that will be drawn.
+    * **Drawings**
+diff -ru -x output -x '*.xlsx' -x __pycache__ lg/LoopGen/loopgen/config.py work/loopgen/config.py
+--- lg/LoopGen/loopgen/config.py	2026-12-05 06:58:59.000000000 +0000
++++ work/loopgen/config.py	2026-12-07 07:31:27.315997305 +0000
+@@ -48,6 +48,17 @@
+     tag_types: List[str]
+     slot_order: List[str] = field(default_factory=list)
+     max_signals: int = 0
++    positions: List[List[str]] = field(default_factory=list)   # fixed slots: [[FIT, PIT], [FI, PI], ...]
++    slot_order_text: str = ""
++
++
++def parse_positions(text) -> List[List[str]]:
++    """'FIT/PIT | FI/PI | FV' -> [['FIT','PIT'], ['FI','PI'], ['FV']].
++    Only for the fixed-position syntax (text contains '|'); the old ';' list returns []."""
++    s = _s(text)
++    if "|" not in s:
++        return []
++    return [[t.strip().upper() for t in re.split(r"[/;,]", p) if t.strip()] for p in s.split("|")]
+ 
+ 
+ @dataclass
+@@ -113,11 +124,16 @@
+     rules = []
+     for _, r in xl["TemplateMap"].iterrows():
+         if _s(r["Template"]):
+-            order = [t.strip().upper() for t in re.split(r"[;,]", _s(r.get("Slot order", ""))) if t.strip()]
++            text = _s(r.get("Slot order", ""))
++            if text in ("-", "*"):
++                text = ""
++            pos = parse_positions(text)
++            order = ([t for p in pos for t in p] if pos else
++                     [t.strip().upper() for t in re.split(r"[;,]", text) if t.strip()])
+             rules.append(TemplateRule(float(_s(r["Priority"]) or 999), _s(r["Template"]),
+                                       _list(r["Databases"]), _s(r["LOOP_TYPE contains"]) or "*",
+                                       _list(r["Tag types"]), order,
+-                                      int(float(_s(r.get("Max signals", "")) or 0))))
++                                      int(float(_s(r.get("Max signals", "")) or 0)), pos, text))
+     rules.sort(key=lambda x: x.priority)
+ 
+     def keyed(sheet):
+diff -ru -x output -x '*.xlsx' -x __pycache__ lg/LoopGen/loopgen/converter.py work/loopgen/converter.py
+--- lg/LoopGen/loopgen/converter.py	2026-12-07 07:22:42.000000000 +0000
++++ work/loopgen/converter.py	2026-12-07 07:32:15.734671789 +0000
+@@ -62,14 +62,18 @@
+ def candidates(rows, single):
+     """value -> [(placeholder, header, slot)] for the sheet's rows."""
+     vals = {}
+-    for k, r in enumerate(rows, 1):
++    for i, r in enumerate(rows, 1):
++        try:                                   # fixed-role slots: the suffix is the row's slot, not its position
++            k = int(r.get("_slot") or i)
++        except (TypeError, ValueError):
++            k = i
+         for h, v in r.items():
+             if not h.startswith("TX1-") or h in NEVER:
+                 continue
+             v = _norm(v)
+             if not v or v == "-":
+                 continue
+-            if k > 1 and h in ("TX1-LOOP", "TX1-LOOP-TITLE", "TX1-DWG-SHEET", "TX1-DWG-BASE", "TX1-SHEET-NO"):
++            if i > 1 and h in ("TX1-LOOP", "TX1-LOOP-TITLE", "TX1-DWG-SHEET", "TX1-DWG-BASE", "TX1-SHEET-NO"):
+                 continue
+             ph = h if (single or h in ("TX1-LOOP", "TX1-LOOP-TITLE", "TX1-DWG-SHEET", "TX1-DWG-BASE",
+                                        "TX1-SHEET-NO")) else f"{h}-{k}"
+@@ -81,7 +85,7 @@
+ 
+ def plan(texts, rows, single=None, order=None):
+     """texts: [dict(id, text, x, y)]. Returns decisions [dict(id, old, new, how, note)]."""
+-    single = len(rows) == 1 if single is None else single
++    single = (len(rows) == 1 and str(rows[0].get("_slot") or 1) in ("1", "1.0")) if single is None else single
+     vals = candidates(rows, single)
+     xs = [t["x"] for t in texts if t["x"] or t["y"]]
+     span = (max(xs) - min(xs)) if xs else 1.0
+@@ -153,7 +157,7 @@
+ 
+ def missing(rows, decisions, single=None):
+     """Values of the sheet that were never found on the drawing (the drawing may not show them)."""
+-    single = len(rows) == 1 if single is None else single
++    single = (len(rows) == 1 and str(rows[0].get("_slot") or 1) in ("1", "1.0")) if single is None else single
+     done = {d["new"] for d in decisions if d["new"]} | {p for d in decisions for p in d["note"].split(", ")}
+     out = []
+     for v, lst in candidates(rows, single).items():
+diff -ru -x output -x '*.xlsx' -x __pycache__ lg/LoopGen/loopgen/generate.py work/loopgen/generate.py
+--- lg/LoopGen/loopgen/generate.py	2026-11-28 07:09:52.000000000 +0000
++++ work/loopgen/generate.py	2026-12-07 07:32:02.791998574 +0000
+@@ -2,8 +2,12 @@
+ import os
+ import re
+ 
++from .master import slot_of
+ from .templates import parse
+ 
++# headers written once per drawing (never with -n): taken from the first signal of the drawing
++DRAWING_LEVEL = {"TX1-LOOP", "TX1-LOOP-TITLE", "TX1-LOOP-TYPE", "TX1-DWG-SHEET", "TX1-DWG-BASE", "TX1-SHEET-NO"}
++
+ REG_HEADERS = {"TX1-DWG-NO": "DrwNo", "TX1-DWG-REV": "Rev", "TX1-DWG-TITLE2": "TitleLine2", "TX1-DWG-SHEETNO": "SheetNo"}
+ 
+ 
+@@ -41,6 +45,9 @@
+                 issues.append(("ERROR", lp.name, "", "", "Template", f"{lp.template} not found / not readable"))
+             continue
+         reg_row = register_row(cfg, lp)
++        by_slot = {}
++        for i, r in enumerate(lp.rows, 1):
++            by_slot.setdefault(slot_of(r, i), r)
+         values = {}
+         for p in info.placeholders:
+             h, slot = parse(p, heads)
+@@ -49,10 +56,14 @@
+             key = p.upper().replace("TXI-", "TX1-")
+             if h in REG_HEADERS:
+                 values[key] = reg_row.get(REG_HEADERS[h], "")
+-            elif slot > len(lp.rows):
++            elif key == h and h in DRAWING_LEVEL and lp.rows:
++                # once per drawing (no -n): first real row, so an empty slot 1 does not blank the title block
++                values[key] = next((r.get(h, "") for r in lp.rows if r.get(h, "")), "")
++                continue
++            elif by_slot.get(slot) is None:   # empty position (or more slots than signals)
+                 values[key] = spare_text if (mode == "SPARE" and h == spare_field) else ""
+             else:
+-                row = lp.rows[slot - 1]
++                row = by_slot[slot]
+                 values[key] = row.get(h, "")
+                 if issues is not None and h in row.get("_missing", []):
+                     issues.append(("WARN", lp.name, row.get("_tag", ""), row.get("_source", ""), "Data says Missing",
+diff -ru -x output -x '*.xlsx' -x __pycache__ lg/LoopGen/loopgen/kit.py work/loopgen/kit.py
+--- lg/LoopGen/loopgen/kit.py	2026-12-05 07:00:28.000000000 +0000
++++ work/loopgen/kit.py	2026-12-07 07:32:10.447140653 +0000
+@@ -7,6 +7,7 @@
+ from openpyxl.utils import get_column_letter
+ 
+ from .common import natural
++from .master import row_at, slot_of
+ 
+ A = "Arial"
+ HF = PatternFill("solid", start_color="1F3864")
+@@ -74,7 +75,8 @@
+         info = reg.get(tname)
+         rule = next((r for r in cfg.rules if r.template.upper() == tname.upper()), None)
+         drawn = info is not None
+-        n_max = max([len(l.rows) for l in ls], default=(info.slots if info else 1))
++        n_max = max([max(slot_of(r, i) for i, r in enumerate(l.rows, 1)) for l in ls if l.rows],
++                    default=(info.slots if info else 1))
+         slots = max(n_max, info.slots if info else 1)
+         ex = max(ls, key=lambda l: (len(l.rows), l.has_sub), default=None)
+         sname = re.sub(r"[\[\]\*\?/\\:]", "_", re.sub(r"\.dgn$", "", tname, flags=re.I))[:31]
+@@ -83,7 +85,7 @@
+         sheet_names[tname] = sname
+         rows_ov.append((tname, "DRAWN - ready" if drawn else "TO DRAW", len(ls),
+                         f"1-{n_max}" if n_max > 1 else "1",
+-                        ";".join(rule.slot_order) if rule and rule.slot_order else "",
++                        (rule.slot_order_text or ";".join(rule.slot_order)) if rule and rule.slot_order else "",
+                         "+".join(sorted(set().union(*[l.sources for l in ls]))) if ls else "",
+                         " | ".join(k for k, _ in Counter(t for l in ls for t in l.loop_types).most_common(2)),
+                         f"{ex.name} ({ex.loop_names[0] if ex.loop_names else ''})" if ex else "", sname))
+@@ -136,10 +138,10 @@
+         ws.append(["drawing", "-", "Title block", h, "(Register tab)", "", "", m])
+     level = {h for h in DRAWING_LEVEL} | SKIP
+     for k in range(1, slots + 1):
+-        rows_k = [l.rows[k - 1] for l in ls if len(l.rows) >= k]
++        rows_k = [r for r in (row_at(l, k) for l in ls) if r is not None]
+         types = Counter(r["_tagtype"] for r in rows_k)
+         tstr = ", ".join(f"{t} ({n})" for t, n in types.most_common(6))
+-        exr = ex.rows[k - 1] if ex and len(ex.rows) >= k else {}
++        exr = (row_at(ex, k) if ex else None) or {}
+         fill = PatternFill("solid", start_color=SLOTFILL[(k - 1) % len(SLOTFILL)])
+         first = True
+         for h in cfg.headers:
+diff -ru -x output -x '*.xlsx' -x __pycache__ lg/LoopGen/loopgen/master.py work/loopgen/master.py
+--- lg/LoopGen/loopgen/master.py	2026-12-07 07:23:14.000000000 +0000
++++ work/loopgen/master.py	2026-12-07 07:31:54.235812928 +0000
+@@ -9,6 +9,7 @@
+ from openpyxl.utils import get_column_letter
+ 
+ from .common import natural, tag_type
++from .config import parse_positions
+ from .templates import TemplateInfo, sort_rows
+ 
+ META = ["Drawing", "Template", "Template from", "Slot", "Status", "Database", "Excel row", "Tag type",
+@@ -131,13 +132,13 @@
+                 why = "No template yet"
+         if pick is None:
+             lp.status, lp.message = "NO TEMPLATE", why or "No TemplateMap rule matches"
+-            order_slots(cfg, lp)
++            order_slots(cfg, lp, issues)
+             continue
+         info = reg.get(pick)
+         lp.template, lp.info = pick, info
+         if info is None:
+             lp.status, lp.message = "NO TEMPLATE", f"{pick} not drawn yet (planned by TemplateMap)"
+-            order_slots(cfg, lp)
++            order_slots(cfg, lp, issues)
+             continue
+         elif n > info.slots:
+             lp.status, lp.message = "ERROR", f"{n} signals but {pick} has only {info.slots} slot(s)"
+@@ -153,12 +154,62 @@
+                 if part not in ph and any(r.get(head, "") not in ("", "-") for r in lp.rows):
+                     issues.append(("WARN", lp.name, lp.rows[0]["_tag"], "+".join(sorted(lp.sources)), "Part not drawn",
+                                    f"This sheet goes through {what} but {pick} has no {head} text"))
+-        order_slots(cfg, lp)
++        order_slots(cfg, lp, issues)
+ 
+ 
+-def order_slots(cfg, lp: Loop):
++def slot_of(r, default=0):
++    """Slot number of a row (1 = TX1-...-1). Falls back to default when not set."""
++    try:
++        return int(r.get("_slot") or default)
++    except (TypeError, ValueError):
++        return default
++
++
++def row_at(lp: Loop, k: int):
++    """The row in slot k, or None when that position is empty."""
++    for i, r in enumerate(lp.rows, 1):
++        if slot_of(r, i) == k:
++            return r
++    return None
++
++
++def fill_positions(rows, positions):
++    """Fixed-role slots. positions = [[allowed tag types or tags], ...], one list per slot.
++    Each position takes the first unused row (in the given order) whose tag type (or tag) is allowed;
++    an unfilled position stays empty. Returns (placed rows, rows that fit no position).
++    Sets r['_slot'] on every row: placed rows get their position, the rest follow the last position."""
++    used, placed = set(), []
++    for k, allowed in enumerate(positions, 1):
++        for r in rows:
++            if id(r) in used:
++                continue
++            if r["_tagtype"].upper() in allowed or r["_tag"].upper() in allowed:
++                used.add(id(r))
++                r["_slot"] = k
++                placed.append(r)
++                break
++    extra = [r for r in rows if id(r) not in used]
++    for j, r in enumerate(extra, len(positions) + 1):
++        r["_slot"] = j
++    return placed, extra
++
++
++def order_slots(cfg, lp: Loop, issues=None):
+     ov = override(cfg, lp).get("Slot order (optional)", "")
+     src_rank = {s.name: i for i, s in enumerate(cfg.sources)}
++    positions = parse_positions(ov) if ov else (lp.rule.positions if lp.rule is not None else [])
++    if positions:
++        rows = sorted(lp.rows, key=lambda r: (src_rank.get(r["_source"], 9), r["_row"]))
++        placed, extra = fill_positions(rows, positions)
++        lp.rows = placed + extra
++        if extra and issues is not None:
++            for r in extra:
++                issues.append(("WARN", lp.name, r["_tag"], r["_source"], "Slot",
++                               f"Tag type {r['_tagtype']} fits no position of the slot order "
++                               f"'{ov or lp.rule.slot_order_text}' - put in slot {r['_slot']}"
++                               + (f", which {lp.template} does not have (not drawn)"
++                                  if lp.info is not None and r["_slot"] > lp.info.slots else "")))
++        return
+     if ov:
+         want = [t.strip().upper() for t in ov.split(";") if t.strip()]
+         rank = lambda r: (want.index(r["_tag"].upper()) if r["_tag"].upper() in want else 999,)
+@@ -167,6 +218,8 @@
+                  (lp.info.tag_types if lp.info else []))
+         rank = lambda r: (types.index(r["_tagtype"]) if r["_tagtype"] in types else 99, src_rank.get(r["_source"], 9))
+     lp.rows.sort(key=lambda r: rank(r) + (src_rank.get(r["_source"], 9), r["_row"]))
++    for i, r in enumerate(lp.rows, 1):          # old ';' syntax: packed, slot = position in the sorted list
++        r["_slot"] = i
+ 
+ 
+ def set_status(loops, issues):
+@@ -233,7 +286,7 @@
+     rows = []
+     for lp in loops:
+         for i, r in enumerate(lp.rows, 1):
+-            rows.append([lp.name, lp.template, lp.template_from, i, lp.status, r["_source"], r["_row"], r["_tagtype"],
++            rows.append([lp.name, lp.template, lp.template_from, slot_of(r, i), lp.status, r["_source"], r["_row"], r["_tagtype"],
+                          r["_sub"]["_tag"] if "_sub" in r else "", ", ".join(r.get("_missing", []))]
+                         + [r.get(h, "") for h in heads])
+     ws = _sheet(wb, "Signals", META + heads, rows, [14, 16, 16, 6, 11, 9, 8, 8, 14, 18], status_col=4,
+Only in work: tests
