@@ -11,6 +11,9 @@ The owner (Mo) asked for this on 31 Dec 2026. Read ../../../CLAUDE.md first: its
    If tonight's market has no open idea, take the first open idea of any market.
 2. Check `LOG.md` and the "What the tests proved" list in CLAUDE.md: never repeat a tested idea.
 3. Marked `[~]` = unfinished on an earlier night: finish it first.
+4. Ideas marked (SEC) need SEC EDGAR data, which requires the `SEC_USER_AGENT` environment variable. If it is not
+   set, skip that idea tonight and take the next one; never invent a contact or use the owner's email.
+   Ideas marked (needs host) need a website the environment does not allow yet: skip them and say so.
 
 ## How to test (no exceptions)
 - **Halal only**: long-only, no leverage, no shorting, no options or futures. Cash earns 0%.
