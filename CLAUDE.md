@@ -113,6 +113,9 @@ Squeeze 20 / 1.5) are best - tuning settings overfits.
   - `trig_01EMUPDukBB2d68einbRLdBL` EGX after-close signals - Sun-Thu 17:13 Cairo
   - `trig_012GnjrM2txdVhgEyLpPvN5N` Quarterly Shariah check refresh - 15 Feb/May/Aug/Nov 10:37 Cairo
   - `trig_01LkVb1eDFu29opxLAbKq2id` Halal daily buy/sell monitor (top-20 model portfolio) - Mon-Fri 17:13 NY
+  - Nightly strategy research - every night 01:36 Cairo, about 1 hour, one new idea per night
+    (halal-quant-lab/reports/research/PROTOCOL.md, IDEAS.md backlog, LOG.md results; data via lab/research_data.py;
+    test skeleton research/_template.py). Reports PASS/FAIL only, never changes the dashboard or rules.
 
 ## Gotchas learned
 - `pkill -f name` kills the very command that runs it; pipe through grep buffers output.
