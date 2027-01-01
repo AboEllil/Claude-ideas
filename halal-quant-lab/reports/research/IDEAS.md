@@ -4,7 +4,7 @@
 research started are listed in CLAUDE.md ("What the tests proved") and are not repeated here.
 
 ## Crypto
-- [ ] Dual momentum for Bitcoin: hold BTC only while its 90-day return is above 0, else cash.
+- [x] Dual momentum for Bitcoin: hold BTC only while its 90-day return is above 0, else cash. (tested 2027-01-01: FAIL)
 - [ ] Altcoin season: hold the top 5 coins by 30-day return vs BTC only while ETH/BTC is above its 50-day average; otherwise hold BTC or cash.
 - [ ] Bollinger squeeze breakout: band width at a 120-day low, then a close above the upper band, exit below the 20-day average.
 - [ ] Turn-of-the-month: hold BTC from the last 2 days of the month to the 3rd day of the next.
